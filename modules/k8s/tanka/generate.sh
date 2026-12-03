@@ -177,14 +177,30 @@ wait
 
 # Handle case where environment is deleted
 #
-# Find all the rendered environments (ignore local since we should not render this anyway)
-rendered_envs=$(find rendered/environments -type d -not -path "*/local" | cut -d/ -f2,3,4 | sort | uniq  | grep -v "environments$")
-# Get a list of known tanka environments
-envs=$(tk env list --names)
-# Check that the rendered environment is known - if not, delete it
-for rendered_env in $rendered_envs; do
-  if ! echo "$envs" | grep -q "$rendered_env"; then
+# Get a list of known tanka environments. Scope this to the environments/ dir
+# (like the calls above) so that copies of the repo nested inside it, such as
+# git worktrees, are not scanned. If tk fails, set -e aborts here rather than
+# treating every rendered environment as unknown.
+known_envs=$(tk env list environments --names)
+if [[ -z "$known_envs" ]]; then
+  echo "No tanka environments found; skipping cleanup of rendered environments."
+  exit 0
+fi
+# Find the rendered environment directories. swap_manifests() writes a
+# kustomization.yaml into every environment it renders, so use that to pick out
+# environment directories and skip app-level parents such as
+# rendered/environments/<app>. Ignore local, since we never render it.
+rendered_envs=$(find rendered/environments -name kustomization.yaml -not -path "*/local/*" -exec dirname {} \; | sed 's|^rendered/||' | sort -u)
+# Delete any rendered environment that is not a known tanka environment.
+# Match whole lines exactly (-xF), and read the list from a here-string rather
+# than a pipe: with pipefail, `echo | grep -q` can fail with SIGPIPE when grep
+# exits early, which used to delete environments that still exist.
+while IFS= read -r rendered_env; do
+  [[ -n "$rendered_env" ]] || continue
+  if ! grep -qxF -- "$rendered_env" <<< "$known_envs"; then
     echo "Found rendered directory ${rendered_env} without an associated environment (deleting)"
     rm -rf "./rendered/${rendered_env}"
   fi
-done
+done <<< "$rendered_envs"
+# Remove any directories (e.g. app-level parents) left empty by the deletions above
+find rendered/environments -mindepth 1 -type d -empty -delete
